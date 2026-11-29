@@ -1,499 +1,231 @@
+
 import asyncio
-import random
-import time
-import aiosqlite
+import logging
 import os
+import re
+import tempfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+import yt_dlp
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import Message
-from aiogram.filters import Command
+from aiogram.filters import CommandStart
+from aiogram.types import Message, FSInputFile
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 
-# ================== НАСТРОЙКИ ==================
+
+# 🍓 НАСТРОЙКИ НЯШКА-БОТА
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_IDS = {5082771401}          # <-- твой Telegram user_id
-DB_PATH = "casino.db"
-START_BALANCE = 1000
-# ===============================================
+WEBHOOK_PATH = "/telegram-webhook"
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
+
+MAX_FILE_SIZE = 45 * 1024 * 1024  # 45 МБ
+
+ALLOWED_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+    "instagram.com",
+    "www.instagram.com",
+    "m.instagram.com",
+    "tiktok.com",
+    "www.tiktok.com",
+    "vm.tiktok.com",
+    "vt.tiktok.com",
+}
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("nyashka")
+
+if not BOT_TOKEN:
+    raise RuntimeError("Не задан BOT_TOKEN в переменных окружения!")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-GAME_EMOJI = {
-    "боулинг": "🎳", "кубик": "🎲", "дартс": "🎯",
-    "футбол": "⚽", "баскетбол": "🏀", "подушки": "🛏️"
-}
 
-WIN_FLAVORS = ["💅 Няшечка просто порвала всех в клочья!", "🔥 Это была самая жаркая схватка!", "✨ Няшечка непобедима!", "🌟 Няшечка-чемпионка!", "🎀 Няшечка знала, что победит!", "👑 Королевская победа няшечки!", "🩷 Няшечка снесла всех своей милотой!"]
-JOIN_FLAVORS = ["💥 Схватка накаляется!", "💫 Вторая няшечка на ринге!", "🎀 Битва начинается!", "⚡️ Сейчас будет жарко!"]
-DESTROY_FLAVORS = ["💀 Мразь была уничтожена без шансов!", "🔥 Распотрошена до последней НЯШки!", "💥 Мразь разлетелась на кусочки!", "🩸 Ни одна НЯШка не выжила!", "⚰️ Мразь отправлена в мир иной!", "💅 Масечка даже не вспотела!"]
+def is_allowed_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme in ("http", "https") and host in ALLOWED_HOSTS
+    except Exception:
+        return False
 
-RANKS = [
-    ("кроха няшечка", 0, 0), ("деточка няшечка", 650, 500), ("подросток няшечка", 1100, 1000),
-    ("немаленькая такая няшечка", 1350, 1500), ("няшечка-сучечка", 2000, 2000), ("няшечка-стервочка", 2350, 2500),
-    ("няшечка-танцовщица", 3000, 3000), ("няшечка-богинябогатейка", 4000, 3500), ("НЯШКА-НЕВАЛЯШКА", 5000, 4000),
-    ("СВЕРХГАЛАКТИЧЕСКАЯ ВЛАДЫКА НЯШЕК", 6000, 4500), ("МиСс НяШ-ВсЕлЕнНаЯ", 10000, 5000),
-]
 
-active_games = {}
-active_bombs = {}
+def download_video(url: str):
+    """Скачивает публичное видео во временную папку."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        options = {
+            "outtmpl": os.path.join(temp_dir, "nyashka_video.%(ext)s"),
+            "format": (
+                "best[ext=mp4][vcodec!=none][acodec!=none]"
+                "/best[ext=mp4]/best"
+            ),
+            "merge_output_format": "mp4",
+            "max_filesize": MAX_FILE_SIZE,
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "restrictfilenames": True,
+            "socket_timeout": 25,
+            "retries": 2,
+        }
 
-# ================== БАЗА ДАННЫХ ==================
-async def init_db():
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY, username TEXT, balance INTEGER DEFAULT 1000,
-                is_admin INTEGER DEFAULT 0, earned INTEGER DEFAULT 0, rank_index INTEGER DEFAULT 0,
-                last_daily INTEGER DEFAULT 0, custom_title TEXT DEFAULT NULL,
-                marriage_id INTEGER DEFAULT NULL, shield_until INTEGER DEFAULT 0
-            )
-        """)
-        for col, definition in [("last_daily", "INTEGER DEFAULT 0"), ("custom_title", "TEXT DEFAULT NULL"), ("marriage_id", "INTEGER DEFAULT NULL"), ("shield_until", "INTEGER DEFAULT 0")]:
-            try: await db.execute(f"ALTER TABLE users ADD COLUMN {col} {definition}")
-            except Exception: pass
-        await db.execute("CREATE TABLE IF NOT EXISTS bank (user_id INTEGER PRIMARY KEY, amount INTEGER DEFAULT 0, deposit_time INTEGER DEFAULT 0)")
-        await db.commit()
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=True)
+            title = info.get("title") or "Видео от няшки"
 
-async def ensure_user(user_id: int, username: str = ""):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("INSERT OR IGNORE INTO users (user_id, username, balance, earned, rank_index, last_daily) VALUES (?, ?, ?, 0, 0, 0)", (user_id, username, START_BALANCE))
-        await db.commit()
+        files = [
+            p for p in Path(temp_dir).glob("*")
+            if p.is_file() and p.suffix.lower() in {
+                ".mp4", ".mov", ".webm", ".mkv"
+            }
+        ]
 
-async def get_balance(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,)) as cur:
-            row = await cur.fetchone()
-            return row[0] if row else 0
+        if not files:
+            raise RuntimeError("Не получилось найти скачанное видео.")
 
-async def add_balance(user_id: int, delta: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("INSERT INTO users (user_id, balance) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET balance = balance + ?", (user_id, delta, delta))
-        await db.commit()
+        video_path = max(files, key=lambda p: p.stat().st_size)
 
-async def get_user_info(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT balance, earned, rank_index, custom_title, marriage_id, shield_until FROM users WHERE user_id = ?", (user_id,)) as cur:
-            return await cur.fetchone()
+        if video_path.stat().st_size > MAX_FILE_SIZE:
+            raise RuntimeError("Видео слишком большое. Лимит — 45 МБ.")
 
-async def set_user_info(user_id: int, balance: int, earned: int, rank_index: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET balance = ?, earned = ?, rank_index = ? WHERE user_id = ?", (balance, earned, rank_index, user_id))
-        await db.commit()
+        # Копируем файл из временной папки, чтобы он не удалился раньше отправки.
+        persistent_path = Path(tempfile.gettempdir()) / (
+            f"nyashka_{os.getpid()}_{video_path.name}"
+        )
+        persistent_path.write_bytes(video_path.read_bytes())
 
-async def find_user_id_by_username(username: str):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT user_id FROM users WHERE username = ?", (username,)) as cur:
-            row = await cur.fetchone()
-            return row[0] if row else None
+        return str(persistent_path), title
 
-async def add_earned(user_id: int, delta: int):
-    if delta <= 0: return None
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET earned = earned + ? WHERE user_id = ?", (delta, user_id))
-        await db.commit()
-    return await check_rank_up(user_id)
 
-async def check_rank_up(user_id: int):
-    info = await get_user_info(user_id)
-    if not info: return None
-    balance, earned, rank_index = info[0], info[1], info[2]
-    new_rank_index = rank_index
-    for i in range(len(RANKS) - 1, rank_index, -1):
-        if earned >= RANKS[i][1]:
-            new_rank_index = i
-            break
-    if new_rank_index == rank_index: return None
-    total_reward = sum(RANKS[i][2] for i in range(rank_index + 1, new_rank_index + 1))
-    await set_user_info(user_id, balance + total_reward, earned, new_rank_index)
-    return (rank_index, new_rank_index, total_reward)
+@dp.message(CommandStart())
+async def start(message: Message):
+    await message.answer(
+        "🍓 Привет-привет, няшка!\n\n"
+        "Я — Няшка-Бот 💗\n"
+        "Отправь мне ссылку на видео из YouTube, Instagram или TikTok, "
+        "а я попробую его скачать и отправить тебе.\n\n"
+        "✨ Просто кидай ссылочку!"
+    )
 
-async def get_rank_name(user_id: int) -> str:
-    info = await get_user_info(user_id)
-    if not info: return RANKS[0][0]
-    if info[3]: return info[3]
-    return RANKS[info[2]][0]
-    # ================== КОМАНДЫ ==================
-@dp.message(Command("start"))
-async def cmd_start(message: Message):
-    await ensure_user(message.from_user.id, message.from_user.username or "")
-    bal = await get_balance(message.from_user.id)
-    rank = await get_rank_name(message.from_user.id)
-    await message.answer(f"🌸 Приветик, няшечка! 🌸\n\n💖 Твой балик: {bal} НЯШ 💖\n🎖 Твоё звание: {rank}\n\nПомощь: /help | Магазин: /shop")
 
-@dp.message(Command("help"))
-async def cmd_help(message: Message):
-    await message.answer("🎀 ПОМОЩЬ 🎀\n\nИгры: «боулинг 100», «слоты 100», «бомба 100»\nБот: /rubka\nБонус: /daily\nБанк: /bank 1000\nКража: /steal @user\nСвадьба: /marry (ответом)\nПеревод: /pay @user 500\n\n💀 Секретные: /destroy, /resetrank")
+@dp.message(F.text)
+async def handle_link(message: Message):
+    text = message.text or ""
+    match = re.search(r"https?://\S+", text)
 
-@dp.message(Command("balance"))
-async def cmd_balance(message: Message):
-    await ensure_user(message.from_user.id)
-    bal = await get_balance(message.from_user.id)
-    rank = await get_rank_name(message.from_user.id)
-    await message.reply(f"💖 Твой балик: {bal} НЯШ 💖\n🎖 Звание: {rank}")
+    if not match:
+        await message.answer(
+            "🥺 Няшка, я не нашёл ссылку!\n"
+            "Пришли мне ссылочку на видео."
+        )
+        return
 
-@dp.message(Command("top"))
-async def cmd_top(message: Message):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT user_id, balance, rank_index, custom_title FROM users ORDER BY balance DESC LIMIT 10") as cur:
-            rows = await cur.fetchall()
-    if not rows: return await message.reply("🥺 Пока никто не играл...")
-    medals = ["🥇", "🥈", "🥉"]
-    lines = ["🏆 ТОП НЯШЕЧЕК 🏆\n"]
-    for i, (uid, bal, rank_i, custom) in enumerate(rows, start=1):
-        try: name = (await bot.get_chat(uid)).full_name
-        except: name = str(uid)
-        prefix = medals[i - 1] if i <= 3 else f"{i}."
-        rank_name = custom if custom else RANKS[rank_i][0]
-        lines.append(f"{prefix} {name} — {bal} НЯШ ({rank_name})")
-    await message.reply("\n".join(lines))
+    url = match.group(0).rstrip(".,!?)]}")
 
-@dp.message(Command("rank"))
-async def cmd_rank(message: Message):
-    info = await get_user_info(message.from_user.id)
-    if not info: return
-    rank_name = await get_rank_name(message.from_user.id)
-    if info[2] + 1 < len(RANKS):
-        next_info = RANKS[info[2] + 1]
-        need = max(0, next_info[1] - info[1])
-        text = f"🎖 Твоё звание: {rank_name}\n💖 Балик: {info[0]} НЯШ\n📊 Отыграно: {info[1]} НЯШ\n\n✨ До звания «{next_info[0]}»: {need} НЯШ"
-    else: text = f"🎖 Твоё звание: {rank_name}\n💖 Балик: {info[0]} НЯШ\n📊 Отыграно: {info[1]} НЯШ\n\n👑 Максимум!"
-    await message.reply(text)
+    if not is_allowed_url(url):
+        await message.answer(
+            "🍓 Я пока умею работать только с YouTube, Instagram и TikTok."
+        )
+        return
 
-@dp.message(Command("ranks"))
-async def cmd_ranks(message: Message):
-    lines = ["🎖 ВСЕ ЗВАНИЯ 🎖\n"] + [f"• {n} — от {t} НЯШ (награда {r})" for n, t, r in RANKS]
-    await message.reply("\n".join(lines))
+    status = await message.answer(
+        "⏳ Няшка уже скачивает видео...\n"
+        "Немножко подожди, пожалуйста 💗"
+    )
 
-@dp.message(Command("pay"))
-async def cmd_pay(message: Message):
-    parts = message.text.split()
-    if len(parts) != 3: return await message.reply("💡 /pay @username 500")
-    target_str, amount_str = parts[1], parts[2]
-    try: amount = int(amount_str)
-    except: return await message.reply("🤔 Число!")
-    if amount <= 0: return await message.reply("🌸 Больше нолика!")
-    target_id = await find_user_id_by_username(target_str[1:]) if target_str.startswith("@") else int(target_str)
-    if not target_id: return await message.reply("🥺 Нет няшечки.")
-    if target_id == message.from_user.id: return await message.reply("😅 Себе нельзя!")
-    if await get_balance(message.from_user.id) < amount: return await message.reply("😔 Не хватает денюжек!")
-    await ensure_user(target_id)
-    await add_balance(message.from_user.id, -amount)
-    await add_balance(target_id, amount)
-    await message.reply(f"💸 Переведено {amount} НЯШ!")
+    file_path = None
 
-@dp.message(Command("fund"))
-async def cmd_fund(message: Message):
-    parts = message.text.split()
-    if len(parts) != 2: return await message.reply("🏥 /fund 500")
-    try: amount = int(parts[1])
-    except: return
-    if amount <= 0 or await get_balance(message.from_user.id) < amount: return await message.reply("😔 Не хватает!")
-    await add_balance(message.from_user.id, -amount)
-    await message.reply(f"🏥💖 Спасибо за {amount} НЯШ для ООО «НЯШЕЧКИИНВАЛИДКИ»! 💖🏥")
+    try:
+        file_path, title = await asyncio.to_thread(download_video, url)
 
-@dp.message(Command("give"))
-async def cmd_give(message: Message):
-    if message.from_user.id not in ADMIN_IDS: return await message.reply("🙅‍♀️ Только масечка!")
-    parts = message.text.split()
-    if len(parts) != 3: return await message.reply("💡 /give @username 500")
-    target, amount_str = parts[1], parts[2]
-    try: amount = int(amount_str)
-    except: return
-    target_id = await find_user_id_by_username(target[1:]) if target.startswith("@") else int(target)
-    if not target_id: return await message.reply("🥺 Нет в базе.")
-    await ensure_user(target_id)
-    await add_balance(target_id, amount)
-    await message.reply(f"💝 Начислено {amount} НЯШ!")
+        await message.answer_video(
+            video=FSInputFile(file_path),
+            caption=f"🍓 Готово, няшка!\n{title[:700]}",
+            supports_streaming=True,
+        )
 
-@dp.message(Command("shop"))
-async def cmd_shop(message: Message):
-    await message.reply("🛒 МАГАЗИН 🛒\n\n1️⃣ /buy title Титул (2000)\n2️⃣ /buy shield (1000)\n3️⃣ /buy kiss (500)", parse_mode="Markdown")
+        await status.delete()
 
-@dp.message(Command("buy"))
-async def cmd_buy(message: Message):
-    parts = message.text.split(maxsplit=2)
-    if len(parts) < 2: return await message.reply("🛒 /shop")
-    item, bal = parts[1].lower(), await get_balance(message.from_user.id)
-    if item == "kiss":
-        if bal < 500: return await message.reply("😔 Не хватает!")
-        await add_balance(message.from_user.id, -500); await message.reply("💋 *Чмок!* 🥰")
-    elif item == "shield":
-        if bal < 1000: return await message.reply("😔 Не хватает!")
-        await add_balance(message.from_user.id, -1000)
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE users SET shield_until = ? WHERE user_id = ?", (int(time.time()) + 86400, message.from_user.id)); await db.commit()
-        await message.reply("🛡️ Щит куплен на 24 часа!")
-    elif item == "title":
-        if bal < 2000: return await message.reply("😔 Не хватает!")
-        if len(parts) < 3: return await message.reply("💡 /buy title ТвойТитул")
-        await add_balance(message.from_user.id, -2000)
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE users SET custom_title = ? WHERE user_id = ?", (parts[2], message.from_user.id)); await db.commit()
-        await message.reply(f"👑 Новый титул: {parts[2]}!")
-    else: await message.reply("🛒 /shop")
+    except yt_dlp.utils.DownloadError:
+        await status.edit_text(
+            "🥺 Не получилось скачать это видео.\n"
+            "Возможно, оно закрыто, удалено или платформа временно "
+            "не отдаёт его."
+        )
 
-@dp.message(Command("steal"))
-async def cmd_steal(message: Message):
-    parts = message.text.split()
-    if len(parts) != 2: return await message.reply("🥷 /steal @username")
-    target_id = await find_user_id_by_username(parts[1][1:]) if parts[1].startswith("@") else int(parts[1])
-    if not target_id or target_id == message.from_user.id: return
-    await ensure_user(target_id)
-    info = await get_user_info(target_id)
-    if info[5] > int(time.time()): return await message.reply("🛡️ Щит! Кража не удалась.")
-    if info[0] < 100: return await message.reply("🥺 Слишком мало НЯШ.")
-    steal = int(info[0] * 0.1)
-    if random.randint(1, 6) >= 4:
-        await add_balance(target_id, -steal); await add_balance(message.from_user.id, steal)
-        await message.reply(f"🥷 УСПЕХ! Украдено {steal} НЯШ!")
-    else:
-        penalty = min(int((await get_balance(message.from_user.id)) * 0.1), 500)
-        await add_balance(message.from_user.id, -penalty); await add_balance(target_id, penalty)
-        await message.reply(f"🚨 ПОЙМАН! Штраф {penalty} НЯШ.")
+    except Exception as error:
+        logger.exception("Ошибка при скачивании: %s", error)
+        await status.edit_text(
+            "💔 Ой, няшка, что-то пошло не так.\n"
+            "Попробуй другую ссылку или видео поменьше."
+        )
 
-@dp.message(Command("marry"))
-async def cmd_marry(message: Message):
-    if not message.reply_to_message: return await message.reply("💍 Ответь на сообщение!")
-    await message.reply(f"💍 {message.reply_to_message.from_user.full_name}, согласна? /agree или /no")
+    finally:
+        if file_path and os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
 
-@dp.message(Command("agree"))
-async def cmd_agree(message: Message):
-    if not message.reply_to_message: return
-    p_id, my_id = message.reply_to_message.from_user.id, message.from_user.id
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET marriage_id = ? WHERE user_id = ?", (my_id, p_id))
-        await db.execute("UPDATE users SET marriage_id = ? WHERE user_id = ?", (p_id, my_id))
-        await db.commit()
-    await message.reply("💖 УРА! Вы теперь вместе!")
 
-@dp.message(Command("no"))
-async def cmd_no(message: Message):
-    if message.reply_to_message: await message.reply("💔 Отказ...")
+async def on_startup(bot: Bot):
+    base_url = (
+        os.getenv("RENDER_EXTERNAL_URL")
+        or os.getenv("WEBHOOK_URL")
+    )
 
-@dp.message(Command("divorce"))
-async def cmd_divorce(message: Message):
-    info = await get_user_info(message.from_user.id)
-    if not info or not info[4]: return await message.reply("💔 Ты не в браке!")
-    spouse = info[4]; total = (await get_balance(message.from_user.id)) + (await get_balance(spouse)); half = total // 2
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET balance = ?, marriage_id = NULL WHERE user_id = ?", (half, message.from_user.id))
-        await db.execute("UPDATE users SET balance = ?, marriage_id = NULL WHERE user_id = ?", (half, spouse))
-        await db.commit()
-    await message.reply("💔 Развод! Имущество поровну.")
+    if not base_url:
+        raise RuntimeError(
+            "Render не передал адрес сервиса. "
+            "Проверь настройки WEBHOOK_URL."
+        )
 
-@dp.message(F.text.lower().in_({"погладить", "гладить"}))
-async def cmd_pet(message: Message):
-    if not message.reply_to_message: return await message.reply("🌸 Кого гладить?")
-    rank = await get_rank_name(message.reply_to_message.from_user.id)
-    await message.reply(f"💖 *гладит {message.reply_to_message.from_user.full_name} ({rank}) по головке* 💖\nМур-мур! 🥰")
+    webhook_url = base_url.rstrip("/") + WEBHOOK_PATH
 
-@dp.message(F.text.lower().in_({"шлёпнуть", "шлепнуть", "шлёп", "шлеп"}))
-async def cmd_spank(message: Message):
-    if not message.reply_to_message: return await message.reply("🍑 Кого шлёпать?")
-    rank = await get_rank_name(message.reply_to_message.from_user.id)
-    await message.reply(f"🍑 *шлёпает {message.reply_to_message.from_user.full_name} ({rank}) по попке* 🍑\nАй! 😼")
+    await bot.set_webhook(
+        url=webhook_url,
+        secret_token=WEBHOOK_SECRET or None,
+        drop_pending_updates=True,
+    )
 
-@dp.message(Command("destroy"))
-async def cmd_destroy(message: Message):
-    if message.from_user.id not in ADMIN_IDS: return await message.reply("🙅‍♀️ Только масечка!")
-    if not message.reply_to_message: return await message.reply("💀 Ответь на сообщение!")
-    target = message.reply_to_message.from_user
-    if target.id in ADMIN_IDS: return await message.reply("😱 Нельзя!")
-    await ensure_user(target.id)
-    info = await get_user_info(target.id)
-    await set_user_info(target.id, 0, info[1], info[2])
-    await message.reply(f"💀🔥 УНИЧТОЖИТЬ МРАЗЬ 🔥💀\nНяшечка {target.full_name} потеряла {info[0]} НЯШ!\n{random.choice(DESTROY_FLAVORS)}")
+    logger.info("Няшка-Бот запущен! Webhook: %s", webhook_url)
 
-@dp.message(Command("resetrank"))
-async def cmd_resetrank(message: Message):
-    if message.from_user.id not in ADMIN_IDS: return await message.reply("🙅‍♀️ Только масечка!")
-    if not message.reply_to_message: return await message.reply("🔄 Ответь на сообщение!")
-    target = message.reply_to_message.from_user
-    await ensure_user(target.id)
-    info = await get_user_info(target.id)
-    await set_user_info(target.id, info[0], 0, 0)
-    await message.reply(f"🔄✨ СБРОС ЗВАНИЯ ✨🔄\nНяшечка {target.full_name} снова кроха-няшечка!")
 
-@dp.message(F.text.regexp(r"^(слоты)\s+\d+$"))
-async def play_slots(message: Message):
-    bet = int(message.text.split()[1])
-    if bet <= 0 or bet > await get_balance(message.from_user.id): return await message.reply("😔 Не хватает!")
-    await add_balance(message.from_user.id, -bet)
-    res = [random.choice(["🍒", "🍋", "💎", "🩷", "👑"]) for _ in range(3)]
-    text = f"🎰 {res[0]} | {res[1]} | {res[2]}\n\n"
-    if res[0] == res[1] == res[2]:
-        await add_balance(message.from_user.id, bet*5); await add_earned(message.from_user.id, bet*5); await check_rank_up(message.from_user.id)
-        text += f"🔥 ДЖЕКПОТ x5! Выигрыш: {bet*5} НЯШ!"
-    elif res[0] == res[1] or res[1] == res[2] or res[0] == res[2]:
-        await add_balance(message.from_user.id, bet*2); await add_earned(message.from_user.id, bet*2); await check_rank_up(message.from_user.id)
-        text += f"✨ Два одинаковых! Выигрыш: {bet*2} НЯШ!"
-    else: text += f"😭 Не повезло! Потеряно: {bet} НЯШ."
-    await message.reply(text)
+async def health(request):
+    return web.Response(text="Няшка жива 🍓")
 
-@dp.message(F.text.regexp(r"^(рулетка)\s+\d+$"))
-async def play_roulette(message: Message):
-    bet = int(message.text.split()[1])
-    if bet <= 0 or bet > await get_balance(message.from_user.id): return await message.reply("😔 Не хватает!")
-    await add_balance(message.from_user.id, -bet)
-    num = random.randint(1, 10)
-    text = f"🎲 Выпало число: {num}\n\n"
-    if num == 10:
-        await add_balance(message.from_user.id, bet*5); await add_earned(message.from_user.id, bet*5); await check_rank_up(message.from_user.id)
-        text += f"👑 ДЖЕКПОТ x5! Выигрыш: {bet*5} НЯШ!"
-    elif num >= 9:
-        await add_balance(message.from_user.id, bet*2); await add_earned(message.from_user.id, bet*2); await check_rank_up(message.from_user.id)
-        text += f"🔥 Выигрыш x2! Получено: {bet*2} НЯШ!"
-    elif num >= 6:
-        await add_balance(message.from_user.id, bet); text += f"🤝 Возврат ставки."
-    else: text += f"😭 Не повезло! Потеряно: {bet} НЯШ."
-    await message.reply(text)
 
-@dp.message(F.text.regexp(r"^(бомба)\s+\d+$"))
-async def play_bomb(message: Message):
-    bet = int(message.text.split()[1])
-    if bet <= 0 or bet > await get_balance(message.from_user.id): return await message.reply("😔 Не хватает!")
-    await add_balance(message.from_user.id, -bet)
-    msg = await message.reply(f"💣 БОМБА НА {bet} НЯШ!\nУ тебя 5 секунд, чтобы написать «разминировать»!")
-    active_bombs[msg.message_id] = {"user_id": message.from_user.id, "bet": bet, "chat_id": message.chat.id, "active": True}
-    await asyncio.sleep(5)
-    bomb = active_bombs.get(msg.message_id)
-    if bomb and bomb["active"]:
-        bomb["active"] = False
-        await bot.send_message(message.chat.id, f"💥 БУМ! Потеряно: {bet} НЯШ.", reply_to_message_id=message.message_id)
+def main():
+    dp.startup.register(on_startup)
 
-@dp.message(F.text.lower().in_({"разминировать", "обезвредить"}))
-async def defuse_bomb(message: Message):
-    if not message.reply_to_message: return
-    bomb = active_bombs.get(message.reply_to_message.message_id)
-    if bomb and bomb["active"] and bomb["user_id"] == message.from_user.id:
-        bomb["active"] = False
-        await add_balance(message.from_user.id, bomb["bet"]*2); await add_earned(message.from_user.id, bomb["bet"]*2); await check_rank_up(message.from_user.id)
-        await message.reply(f"✂️ РАЗМИНИРОВАНО! Выигрыш: {bomb['bet']*2} НЯШ!")
-
-@dp.message(Command("daily"))
-async def cmd_daily(message: Message):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT last_daily FROM users WHERE user_id = ?", (message.from_user.id,)) as cur:
-            row = await cur.fetchone()
-            last = row[0] if row and row[0] else 0
-    now = int(time.time())
-    if now - last < 86400: return await message.reply(f"⏳ Жди {(86400 - (now - last)) // 3600} ч.")
-    reward = random.randint(100, 500)
-    await add_balance(message.from_user.id, reward); await add_earned(message.from_user.id, reward)
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET last_daily = ? WHERE user_id = ?", (now, message.from_user.id)); await db.commit()
-    await message.reply(f"🎁 СУНДУК ОТКРЫТ! Внутри: {reward} НЯШ 💖")
-
-@dp.message(Command("bank"))
-async def cmd_bank(message: Message):
-    parts = message.text.split()
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT amount, deposit_time FROM bank WHERE user_id = ?", (message.from_user.id,)) as cur:
-            row = await cur.fetchone()
-            bank_amt, dep_time = (row[0], row[1]) if row else (0, 0)
-    now = int(time.time())
-    if len(parts) == 2 and parts[1].lower() in ["take", "забрать"]:
-        if bank_amt <= 0: return await message.reply("🏦 Нет вклада!")
-        if now - dep_time < 86400:
-            withdraw = bank_amt - int(bank_amt * 0.10); text = f"🏦 Забрала раньше! Штраф 10%. Получено: {withdraw} НЯШ."
-        else:
-            withdraw = int(bank_amt * 1.10); text = f"🏦 Вклад созрел! Получено: {withdraw} НЯШ (x1.10)."
-        await add_balance(message.from_user.id, withdraw)
-        async with aiosqlite.connect(DB_PATH) as db: await db.execute("DELETE FROM bank WHERE user_id = ?", (message.from_user.id,)); await db.commit()
-        return await message.reply(text)
-    if len(parts) != 2: return await message.reply("🏦 /bank 1000 или /bank take")
-    try: amount = int(parts[1])
-    except: return
-    if amount <= 0 or bank_amt > 0 or await get_balance(message.from_user.id) < amount: return await message.reply("😔 Ошибка вклада!")
-    await add_balance(message.from_user.id, -amount)
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("INSERT OR REPLACE INTO bank VALUES (?, ?, ?)", (message.from_user.id, amount, now)); await db.commit()
-    await message.reply(f"🏦 Ты положила {amount} НЯШ под 10%!")
-
-@dp.message(Command("rubka"))
-async def cmd_rubka(message: Message):
-    await message.answer("🤖 **РУБКА** 🤖\n\nНапиши: `рубка кубик 100` (или боулинг, дартс, футбол, баскетбол, слоты)", parse_mode="Markdown")
-
-@dp.message(F.text.regexp(r"^рубка\s+(боулинг|кубик|дартс|футбол|баскетбол|слоты)\s+\d+$"))
-async def start_bot_game(message: Message):
-    parts = message.text.split(); game_name, bet = parts[1], int(parts[2])
-    if bet <= 0 or bet > await get_balance(message.from_user.id): return await message.reply("😔 Не хватает!")
-    emoji = GAME_EMOJI.get(game_name, "🎲")
-    await add_balance(message.from_user.id, -bet)
-    p_dice = await message.bot.send_dice(chat_id=message.chat.id, emoji=emoji, reply_to_message_id=message.message_id)
-    await asyncio.sleep(1.5)
-    b_dice = await message.bot.send_dice(chat_id=message.chat.id, emoji=emoji)
-    p_val, b_val = p_dice.dice.value, b_dice.dice.value
-    pot = bet * 2
-    text = f"🤖 РУБКА\nТы: {p_val}\nБот: {b_val}\n\n"
-    if p_val > b_val:
-        await add_balance(message.from_user.id, pot); await add_earned(message.from_user.id, pot); await check_rank_up(message.from_user.id)
-        text += f"🏆 ПОБЕДА! Выигрыш: {pot} НЯШ"
-    elif p_val < b_val: text += f"😭 БОТ ПОБЕДИЛ! Потеряно: {bet} НЯШ"
-    else:
-        await add_balance(message.from_user.id, bet); text += f"🤝 НИЧЬЯ! Возврат {bet} НЯШ"
-    await message.answer(text)
-
-@dp.message(F.text.regexp(r"^(боулинг|кубик|дартс|футбол|баскетбол|подушки)\s+\d+$"))
-async def start_game(message: Message):
-    parts = message.text.split(); game_name, bet = parts[0], int(parts[1])
-    if bet <= 0 or bet > await get_balance(message.from_user.id): return await message.reply("😔 Не хватает!")
-    emoji = GAME_EMOJI[game_name]
-    await add_balance(message.from_user.id, -bet)
-    sent = await message.bot.send_dice(chat_id=message.chat.id, emoji=emoji, reply_to_message_id=message.message_id)
-    active_games[sent.message_id] = {"chat_id": message.chat.id, "creator": message.from_user.id, "bet": bet, "emoji": emoji, "game_name": game_name, "players": {message.from_user.id: sent.dice.value}}
-    await message.answer(f"🩷🤯ПРОТИВОСТОЯНИЕ НЯШЕЧЕК🤯🩷\nИгрулька: {game_name}\nСтавка: {bet} НЯШ\nУ создателя: {sent.dice.value}\n👉 Ответь эмодзи {emoji}!")
-
-@dp.message(F.reply_to_message, F.dice)
-async def join_game(message: Message):
-    game = active_games.get(message.reply_to_message.message_id)
-    if not game or message.dice.emoji != game["emoji"]: return
-    user_id = message.from_user.id
-    if user_id in game["players"]: return await message.reply("😾Ты уже сражаешься!")
-    if len(game["players"]) >= 2: return await message.reply("няяш, тут уже играют !")
-    await ensure_user(user_id)
-    if await get_balance(user_id) < game["bet"]: return await message.reply("😔няяшечка😔 савсемушки не осталось 💵денюжек💵")
-    await add_balance(user_id, -game["bet"])
-    game["players"][user_id] = message.dice.value
-    await message.reply(f"😻НЯШЕЧКА ХОЧЕТ СРАЗИТЬСЯ😻\nТвой результат: {message.dice.value}")
-    if len(game["players"]) >= 2:
-        await finalize_game(message.reply_to_message.message_id)
-
-async def finalize_game(game_id: int):
-    game = active_games.pop(game_id, None)
-    if not game: return
-    players = game["players"]
-    max_val = max(players.values())
-    winners = [uid for uid, v in players.items() if v == max_val]
-    pot = game["bet"] * len(players)
-    if len(winners) == 1:
-        winner_id = winners[0]
-        await add_balance(winner_id, pot); await add_earned(winner_id, pot); await check_rank_up(winner_id)
-        new_bal = await get_balance(winner_id)
-        try: name = (await bot.get_chat(winner_id)).full_name
-        except: name = str(winner_id)
-        text = f"🤯СРАЗИЛИСЬ В СХВАТКЕ🤯\nВЫИГРАЛА: {name}\nРезультат: {max_val}\nВыигрыш: {pot} НЯШ\nНовый балик: {new_bal}\n\n{random.choice(WIN_FLAVORS)}"
-        await bot.send_message(game["chat_id"], text)
-    else:
-        for uid in players: await add_balance(uid, game["bet"])
-        await bot.send_message(game["chat_id"], "🥰НИЧЬЯШЕЧКА🥰 ВАШИ 💸ДЕНЮЖКИ ВОЗВРАЩЕНЫ💸")
-
-# ================== ЗАПУСК ==================
-from aiohttp import web
-
-async def web_server():
     app = web.Application()
-    app.router.add_get('/', lambda r: web.Response(text="Bot is alive!"))
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, '0.0.0.0', 8080)
-    await site.start()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
 
-async def main():
-    await init_db()
-    asyncio.create_task(web_server())
-    print("Бот-няшечка запущен... 🌸")
-    await dp.start_polling(bot)
+    SimpleRequestHandler(
+        dispatcher=dp,
+        bot=bot,
+        secret_token=WEBHOOK_SECRET or None,
+        handle_in_background=True,
+    ).register(app, path=WEBHOOK_PATH)
+
+    setup_application(app, dp, bot=bot)
+
+    port = int(os.getenv("PORT", "10000"))
+
+    web.run_app(
+        app,
+        host="0.0.0.0",
+        port=port,
+    )
+
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
