@@ -153,11 +153,12 @@ async def handle_link(message: Message):
 
         await status.delete()
 
-    except yt_dlp.utils.DownloadError:
+        except yt_dlp.utils.DownloadError as error:
+        logger.error("yt-dlp DownloadError: %s", error, exc_info=True)
         await status.edit_text(
             "🥺 Не получилось скачать это видео.\n"
-            "Возможно, оно закрыто, удалено или платформа временно "
-            "не отдаёт его."
+            "Возможно, платформа временно ограничила загрузку. "
+            "Попробуй чуть позже или пришли другую ссылку."
         )
 
     except Exception as error:
